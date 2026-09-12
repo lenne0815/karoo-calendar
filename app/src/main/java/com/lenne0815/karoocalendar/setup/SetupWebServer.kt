@@ -1,5 +1,8 @@
 package com.lenne0815.karoocalendar.setup
 
+import com.lenne0815.karoocalendar.calendar.CalendarUrl
+import com.lenne0815.karoocalendar.calendar.CalendarSetupChange
+import com.lenne0815.karoocalendar.calendar.CalendarSyncStatus
 import java.io.ByteArrayOutputStream
 import java.net.BindException
 import java.net.ServerSocket
@@ -11,12 +14,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class SetupWebServer(
-    private val saveCalendarUrl: (String) -> Unit,
+    private val saveCalendars: (List<CalendarSetupChange>) -> Unit,
     private val onSaved: () -> Unit,
     private val preferredPort: Int = DEFAULT_PORT,
     private val token: String = newToken(),
+    private val calendarStatus: () -> List<CalendarSyncStatus> = { emptyList() },
 ) {
     private val running = AtomicBoolean(false)
+    private val stateLock = Any()
+    private val clients = mutableSetOf<Socket>()
+    private var saved = false
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
 
@@ -24,20 +31,23 @@ class SetupWebServer(
     val port: Int?
         get() = serverSocket?.localPort
 
-    fun start(): Int {
+    fun start(): Int = synchronized(stateLock) {
         if (running.get()) return requireNotNull(port)
         val socket = bindSocket()
         serverSocket = socket
         running.set(true)
+        saved = false
         acceptThread = thread(name = "KarooCalendarSetupServer", isDaemon = true) {
             acceptLoop(socket)
         }
-        return socket.localPort
+        socket.localPort
     }
 
-    fun stop() {
+    fun stop() = synchronized(stateLock) {
         running.set(false)
         runCatching { serverSocket?.close() }
+        clients.forEach { runCatching { it.close() } }
+        clients.clear()
         serverSocket = null
         acceptThread = null
     }
@@ -57,18 +67,44 @@ class SetupWebServer(
     private fun acceptLoop(socket: ServerSocket) {
         while (running.get()) {
             val client = runCatching { socket.accept() }.getOrNull() ?: break
+            val accepted = synchronized(stateLock) {
+                if (!running.get() || serverSocket !== socket || clients.size >= MAX_CLIENTS) false
+                else clients.add(client)
+            }
+            if (!accepted) {
+                runCatching { client.close() }
+                continue
+            }
             thread(name = "KarooCalendarSetupRequest", isDaemon = true) {
-                client.use { handleClient(it) }
+                // Timeouts and disconnected browsers must not reach Android's uncaught handler.
+                try {
+                    runCatching { client.use { handleClient(it) } }
+                } finally {
+                    synchronized(stateLock) { clients.remove(client) }
+                }
             }
         }
     }
 
     private fun handleClient(socket: Socket) {
-        val request = readRequest(socket) ?: return
-        val response = handleRequest(request)
-        socket.getOutputStream().use { output ->
-            output.write(response.toBytes())
-            output.flush()
+        var request: HttpRequest? = null
+        val response = try {
+            request = readRequest(socket) ?: return
+            handleRequest(request)
+        } catch (_: IllegalArgumentException) {
+            HttpResponse(400, "Bad Request", "text/plain; charset=utf-8", "Invalid setup request")
+        }
+        val successfulSave = request?.method == "POST" && response.statusCode == 200
+        try {
+            socket.getOutputStream().use { output ->
+                output.write(response.toBytes())
+                output.flush()
+            }
+        } finally {
+            if (successfulSave) {
+                stop()
+                onSaved()
+            }
         }
     }
 
@@ -84,6 +120,7 @@ class SetupWebServer(
             lastFour = ((lastFour shl 8) or next) and 0xFFFFFFFF.toInt()
             if (lastFour == HEADER_END) break
         }
+        require(lastFour == HEADER_END) { "Header too large" }
         val headerText = headerBytes.toString(StandardCharsets.UTF_8.name())
         val lines = headerText.split("\r\n")
         val requestLineParts = lines.firstOrNull()?.split(" ").orEmpty()
@@ -98,13 +135,17 @@ class SetupWebServer(
                 }
             }
             .toMap()
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceAtMost(MAX_BODY_BYTES) ?: 0
+        require("transfer-encoding" !in headers) { "Unsupported transfer encoding" }
+        val contentLength = headers["content-length"]?.let {
+            requireNotNull(it.toIntOrNull()) { "Invalid content length" }
+        } ?: 0
+        require(contentLength in 0..MAX_BODY_BYTES) { "Invalid content length" }
         val body = if (contentLength > 0) {
             val bodyBytes = ByteArray(contentLength)
             var offset = 0
             while (offset < contentLength) {
                 val read = input.read(bodyBytes, offset, contentLength - offset)
-                if (read == -1) break
+                require(read != -1) { "Incomplete request body" }
                 offset += read
             }
             bodyBytes.copyOf(offset).toString(StandardCharsets.UTF_8)
@@ -127,31 +168,47 @@ class SetupWebServer(
         }
         return when (request.method) {
             "GET", "HEAD" -> HttpResponse(200, "OK", "text/html; charset=utf-8", setupPage())
-            "POST" -> saveFromBody(request.body)
+            "POST" -> synchronized(stateLock) {
+                if (!running.get() || saved) {
+                    HttpResponse(409, "Conflict", "text/plain; charset=utf-8", "Setup finished")
+                } else {
+                    saveFromBody(request.body).also { saved = it.statusCode == 200 }
+                }
+            }
             else -> HttpResponse(405, "Method Not Allowed", "text/plain; charset=utf-8", "Method not allowed")
         }
     }
 
     private fun saveFromBody(body: String): HttpResponse {
-        val calendarUrl = decodeForm(body)["calendarUrl"]?.trim().orEmpty()
-        if (!calendarUrl.startsWith("https://")) {
+        val changes = runCatching {
+            val form = decodeForm(body)
+            (1..2).mapNotNull { slot ->
+                val suffix = if (slot == 1) "" else "2"
+                val url = form["calendarUrl$suffix"]?.trim()?.takeIf { it.isNotBlank() }
+                val remove = form["remove$suffix"] == "on"
+                val name = form["name$suffix"]?.trim()?.takeIf { it.isNotBlank() }
+                require(!(remove && url != null)) { "Conflicting setup fields" }
+                if (url == null && !remove && name == null) null
+                else CalendarSetupChange(slot, url?.let(CalendarUrl::validate), remove, name)
+            }.also { require(it.isNotEmpty()) }
+        }.getOrNull()
+        if (changes == null) {
             return HttpResponse(
                 400,
                 "Bad Request",
                 "text/html; charset=utf-8",
-                messagePage("Use an https iCal URL."),
+                messagePage("Enter an https iCal URL, or select a calendar to remove."),
             )
         }
         return runCatching {
-            saveCalendarUrl(calendarUrl)
-            onSaved()
+            saveCalendars(changes)
             HttpResponse(200, "OK", "text/html; charset=utf-8", messagePage("Saved on Karoo."))
-        }.getOrElse { throwable ->
+        }.getOrElse {
             HttpResponse(
                 400,
                 "Bad Request",
                 "text/html; charset=utf-8",
-                messagePage(throwable.message ?: "Unable to save calendar URL."),
+                messagePage("Unable to save calendar URL."),
             )
         }
     }
@@ -170,6 +227,11 @@ class SetupWebServer(
             main{max-width:520px;margin:0 auto}
             label{display:block;font-weight:700;margin:0 0 10px}
             input{box-sizing:border-box;width:100%;font-size:16px;padding:13px;border-radius:8px;border:1px solid #444;background:#222;color:#fff}
+            fieldset{border:0;padding:0;margin:0 0 24px;min-width:0}
+            legend{font-weight:700;margin-bottom:14px}
+            .name{margin-bottom:14px}
+            .remove{display:flex;align-items:center;gap:8px;font-weight:400;margin:12px 0 0}
+            .remove input{width:20px;height:20px;flex:0 0 20px}
             button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:8px;background:#20d39b;color:#07130f;font-weight:800;font-size:16px}
             p{color:#cfcfcf;line-height:1.4}
           </style>
@@ -178,8 +240,7 @@ class SetupWebServer(
           <main>
             <h1>Karoo Calendar</h1>
             <form method="post" autocomplete="off">
-              <label for="calendarUrl">Private iCal URL</label>
-              <input id="calendarUrl" name="calendarUrl" type="url" inputmode="url" required autofocus autocapitalize="none" spellcheck="false" placeholder="https://calendar.google.com/.../basic.ics">
+              ${calendarFields()}
               <button type="submit">Save to Karoo</button>
             </form>
             <p>This local setup page is available only while setup is running on the Karoo.</p>
@@ -187,6 +248,28 @@ class SetupWebServer(
         </body>
         </html>
         """.trimIndent()
+
+    private fun calendarFields(): String {
+        val configured = calendarStatus().associateBy { it.slot }
+        return (1..2).joinToString("\n") { slot ->
+            val suffix = if (slot == 1) "" else "2"
+            val name = escapeHtml(configured[slot]?.name ?: "Calendar $slot")
+            val removal = if (configured.containsKey(slot)) {
+                """<label class="remove"><input type="checkbox" name="remove$suffix">Remove saved calendar</label>"""
+            } else ""
+            val placeholder = if (configured.containsKey(slot)) "Leave blank to keep saved URL" else "https://calendar.google.com/.../basic.ics"
+            """
+            <fieldset>
+              <legend>Calendar $slot${if (slot == 2) " (optional)" else ""}</legend>
+              <label for="name$suffix">Name</label>
+              <input class="name" id="name$suffix" name="name$suffix" value="$name" maxlength="32" autocomplete="off">
+              <label for="calendarUrl$suffix">Private iCal URL</label>
+              <input id="calendarUrl$suffix" name="calendarUrl$suffix" type="url" inputmode="url" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="$placeholder">
+              $removal
+            </fieldset>
+            """.trimIndent()
+        }
+    }
 
     private fun messagePage(message: String): String =
         """
@@ -242,6 +325,7 @@ class SetupWebServer(
         private const val DEFAULT_PORT = 8787
         private const val PORT_SCAN_COUNT = 20
         private const val SOCKET_TIMEOUT_MS = 5000
+        private const val MAX_CLIENTS = 4
         private const val MAX_HEADER_BYTES = 8192
         private const val MAX_BODY_BYTES = 32 * 1024
         private const val HEADER_END = 0x0D0A0D0A

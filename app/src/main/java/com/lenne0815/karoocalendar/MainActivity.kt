@@ -4,6 +4,9 @@ import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ArrayAdapter
+import android.widget.Spinner
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -28,6 +31,8 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
     private lateinit var repository: CalendarRepository
     private lateinit var urlInput: EditText
+    private lateinit var calendarSelector: Spinner
+    private lateinit var removeCalendarButton: ImageButton
     private lateinit var configuredView: TextView
     private lateinit var statusView: TextView
     private lateinit var nowView: TextView
@@ -47,6 +52,10 @@ class MainActivity : AppCompatActivity() {
         repository = CalendarRepository(this)
 
         urlInput = findViewById(R.id.inputCalendarUrl)
+        calendarSelector = findViewById(R.id.spinnerCalendar)
+        removeCalendarButton = findViewById(R.id.btnRemoveCalendar)
+        calendarSelector.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Calendar 1", "Calendar 2"))
         configuredView = findViewById(R.id.txtConfigured)
         statusView = findViewById(R.id.txtStatus)
         nowView = findViewById(R.id.txtNow)
@@ -59,6 +68,12 @@ class MainActivity : AppCompatActivity() {
         eventsLayout = findViewById(R.id.layoutEvents)
 
         saveButton.setOnClickListener { saveUrlFromInput() }
+        removeCalendarButton.setOnClickListener {
+            repository.clearCalendarUrl(calendarSelector.selectedItemPosition + 1)
+            urlInput.text?.clear()
+            render(repository.snapshot())
+            refreshCalendar(replaceRunning = true)
+        }
         refreshButton.setOnClickListener { refreshCalendar() }
         setupActionButton.setOnClickListener {
             if (setupWebServer == null) {
@@ -80,7 +95,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (seedDebugUrlIfPresent()) {
-            refreshCalendar()
+            refreshCalendar(replaceRunning = true)
         }
     }
 
@@ -120,12 +135,13 @@ class MainActivity : AppCompatActivity() {
     private fun startSetupServer() {
         if (setupWebServer != null) return
         val server = SetupWebServer(
-            saveCalendarUrl = { repository.saveCalendarUrl(it) },
+            saveCalendars = { repository.saveCalendars(it) },
+            calendarStatus = { repository.snapshot().calendars },
             onSaved = {
                 runOnUiThread {
                     render(repository.snapshot())
                     stopSetupServer("Saved from phone")
-                    refreshCalendar()
+                    refreshCalendar(replaceRunning = true)
                 }
             },
         )
@@ -192,24 +208,29 @@ class MainActivity : AppCompatActivity() {
             return
         }
         runCatching {
-            repository.saveCalendarUrl(value)
+            repository.saveCalendarUrl(value, calendarSelector.selectedItemPosition + 1)
             urlInput.text?.clear()
             hideKeyboard()
             render(repository.snapshot())
-            refreshCalendar()
+            refreshCalendar(replaceRunning = true)
         }.onFailure {
             statusView.text = it.message ?: "Unable to save URL"
         }
     }
 
-    private fun refreshCalendar() {
-        if (refreshJob?.isActive == true) return
-        setRefreshing(true)
-        statusView.text = "Refreshing calendar..."
+    private fun refreshCalendar(replaceRunning: Boolean = false) {
+        val previous = refreshJob
+        if (previous?.isActive == true && !replaceRunning) return
+        previous?.cancel()
         refreshJob = lifecycleScope.launch {
-            val snapshot = repository.refreshToday()
-            render(snapshot)
-            setRefreshing(false)
+            previous?.join()
+            setRefreshing(true)
+            statusView.text = "Refreshing calendar..."
+            try {
+                render(repository.refreshToday())
+            } finally {
+                setRefreshing(false)
+            }
         }
     }
 
@@ -222,7 +243,7 @@ class MainActivity : AppCompatActivity() {
         val zone = ZoneId.systemDefault()
         val now = Instant.now()
         configuredView.text = if (snapshot.configured) {
-            "Calendar configured"
+            snapshot.calendars.joinToString(" + ") { it.name }
         } else {
             "No private iCal URL saved"
         }
@@ -242,7 +263,8 @@ class MainActivity : AppCompatActivity() {
             eventsLayout.addView(
                 eventView(
                     title = event.title,
-                    subtitle = CalendarDisplay.eventTimeLabel(event, zone),
+                    subtitle = listOf(CalendarDisplay.eventTimeLabel(event, zone),
+                        CalendarDisplay.eventSourceLabel(event)).filter { it.isNotBlank() }.joinToString(" | "),
                     active = active,
                 ),
             )

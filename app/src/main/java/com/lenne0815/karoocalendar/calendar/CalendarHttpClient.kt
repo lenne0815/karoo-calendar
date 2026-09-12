@@ -7,6 +7,8 @@ import io.hammerhead.karooext.KarooSystemService
 import io.hammerhead.karooext.models.HttpResponseState
 import io.hammerhead.karooext.models.OnHttpResponse
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -28,6 +30,7 @@ class CalendarHttpClient(
     override suspend fun fetch(url: String): String {
         val context = appContext ?: return directClient.fetch(url)
         val karooResult = runCatching { fetchViaKarooSystem(context, url) }
+        currentCoroutineContext().ensureActive()
         if (karooResult.isSuccess) {
             Log.i(TAG, "Calendar fetched via Karoo system HTTP")
             return karooResult.getOrThrow()
@@ -40,6 +43,7 @@ class CalendarHttpClient(
         return runCatching { directClient.fetch(url) }.onSuccess {
             Log.i(TAG, "Calendar fetched via direct HTTPS")
         }.getOrElse { directError ->
+            currentCoroutineContext().ensureActive()
             throw IOException(
                 "Karoo/phone sync failed; direct sync also failed: ${directError::class.java.simpleName}",
                 karooResult.exceptionOrNull(),
@@ -114,7 +118,7 @@ class CalendarHttpClient(
         private const val TAG = "KarooCalendar"
 
         private fun safeFailureLabel(throwable: Throwable?): String =
-            throwable?.message?.let(::sanitizeError) ?: throwable?.javaClass?.simpleName ?: "unknown"
+            throwable?.javaClass?.simpleName ?: "unknown"
 
         private fun sanitizeError(value: String): String =
             value

@@ -11,6 +11,7 @@ data class CalendarEvent(
     val startEpochMillis: Long,
     val endEpochMillis: Long,
     val allDay: Boolean,
+    val sourceNames: List<String> = emptyList(),
 ) {
     val startInstant: Instant get() = Instant.ofEpochMilli(startEpochMillis)
     val endInstant: Instant get() = Instant.ofEpochMilli(endEpochMillis)
@@ -32,12 +33,27 @@ data class AgendaSnapshot(
     val lastSyncMillis: Long,
     val lastError: String?,
     val configured: Boolean,
+    val calendars: List<CalendarSyncStatus> = emptyList(),
 ) {
     companion object {
         fun empty(dayIso: String, configured: Boolean, lastError: String? = null): AgendaSnapshot =
             AgendaSnapshot(dayIso, emptyList(), 0L, lastError, configured)
     }
 }
+
+data class CalendarSyncStatus(
+    val slot: Int,
+    val name: String,
+    val lastSyncMillis: Long,
+    val lastError: String?,
+)
+
+data class CalendarSetupChange(
+    val slot: Int,
+    val url: String? = null,
+    val remove: Boolean = false,
+    val name: String? = null,
+)
 
 object CalendarDisplay {
     private val timeFormatter: DateTimeFormatter =
@@ -49,6 +65,8 @@ object CalendarDisplay {
         val end = event.endInstant.atZone(zone).format(timeFormatter)
         return "$start-$end"
     }
+
+    fun eventSourceLabel(event: CalendarEvent): String = event.sourceNames.joinToString(" + ")
 
     fun allDayEvents(events: List<CalendarEvent>): List<CalendarEvent> =
         events.filter { it.allDay }
@@ -70,19 +88,29 @@ object CalendarDisplay {
         primary: CalendarEvent?,
         now: Instant,
     ): List<CalendarEvent> {
-        val remaining = events.filter { !it.allDay && it.id != primary?.id }
+        val remaining = events.filter { !it.allDay && it != primary }
         return remaining
             .filter { it.endInstant.isAfter(now) }
             .sortedWith(compareBy<CalendarEvent> { !it.overlaps(now) }.thenBy { it.startEpochMillis })
     }
 
     fun statusLabel(snapshot: AgendaSnapshot, now: Instant, zone: ZoneId): String {
+        if (snapshot.calendars.size > 1) {
+            return snapshot.calendars.joinToString("\n") { calendar ->
+                val single = AgendaSnapshot(snapshot.dayIso, emptyList(), calendar.lastSyncMillis, calendar.lastError, true)
+                "${calendar.name}: ${rideSyncIndicator(single, now, zone)}"
+            }
+        }
         if (!snapshot.configured) return "No calendar configured"
         if (snapshot.lastSyncMillis <= 0L && snapshot.lastError != null) return snapshot.lastError
         if (snapshot.lastSyncMillis <= 0L) return "Not synced yet"
         val syncTime = Instant.ofEpochMilli(snapshot.lastSyncMillis).atZone(zone).format(timeFormatter)
         val stale = now.toEpochMilli() - snapshot.lastSyncMillis > 30L * 60L * 1000L
-        return if (stale) "Stale, synced $syncTime" else "Synced $syncTime"
+        return when {
+            snapshot.lastError != null -> "Cached, synced $syncTime (${snapshot.lastError})"
+            stale -> "Stale, synced $syncTime"
+            else -> "Synced $syncTime"
+        }
     }
 
     fun rideSyncIndicator(snapshot: AgendaSnapshot, now: Instant, zone: ZoneId): String {
@@ -97,6 +125,7 @@ object CalendarDisplay {
         }
         val stale = now.toEpochMilli() - snapshot.lastSyncMillis > 30L * 60L * 1000L
         val prefix = when {
+            snapshot.calendars.size > 1 && snapshot.calendars.any { it.lastSyncMillis <= 0L } -> "PARTIAL"
             snapshot.lastError != null -> "CACHE"
             stale -> "STALE"
             else -> "SYNC"

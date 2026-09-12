@@ -165,6 +165,106 @@ class IcsParserTest {
         assertTrue(result.isFailure)
     }
 
+    @Test
+    fun expandsFirstMondayAndLastWeekdayOfMonth() {
+        val firstMonday = calendar("""
+            BEGIN:VEVENT
+            UID:monthly
+            DTSTART;TZID=Europe/Berlin:20260601T090000
+            DTEND;TZID=Europe/Berlin:20260601T100000
+            RRULE:FREQ=MONTHLY;BYDAY=1MO
+            SUMMARY:Monthly ride
+            END:VEVENT
+        """.trimIndent())
+        assertEquals(1, parser.parseDay(firstMonday, LocalDate.of(2026, 7, 6), zone).size)
+        assertTrue(parser.parseDay(firstMonday, LocalDate.of(2026, 7, 1), zone).isEmpty())
+
+        val lastWeekday = firstMonday.replace("BYDAY=1MO", "BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")
+        assertEquals(1, parser.parseDay(lastWeekday, LocalDate.of(2026, 7, 31), zone).size)
+        assertTrue(parser.parseDay(lastWeekday, LocalDate.of(2026, 7, 30), zone).isEmpty())
+    }
+
+    @Test
+    fun expandsNegativeMonthDayAndYearlyMonthRule() {
+        val feed = calendar("""
+            BEGIN:VEVENT
+            UID:month-end
+            DTSTART;VALUE=DATE:20260131
+            RRULE:FREQ=MONTHLY;BYMONTHDAY=-1
+            SUMMARY:Month end
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:yearly
+            DTSTART;VALUE=DATE:20260302
+            RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=1MO
+            SUMMARY:Annual ride
+            END:VEVENT
+        """.trimIndent())
+        assertEquals(listOf("Month end"), parser.parseDay(feed, LocalDate.of(2026, 2, 28), zone).map { it.title })
+        assertEquals(listOf("Annual ride"), parser.parseDay(feed, LocalDate.of(2027, 3, 1), zone).map { it.title })
+    }
+
+    @Test
+    fun allDayRecurrenceDoesNotSpillIntoNextDayAcrossDst() {
+        val feed = calendar("""
+            BEGIN:VEVENT
+            UID:dst-day
+            DTSTART;VALUE=DATE:20260322
+            DTEND;VALUE=DATE:20260323
+            RRULE:FREQ=WEEKLY;COUNT=2
+            SUMMARY:Sunday
+            END:VEVENT
+        """.trimIndent())
+        val sunday = parser.parseDay(feed, LocalDate.of(2026, 3, 29), zone).single()
+        assertEquals(Instant.parse("2026-03-29T22:00:00Z"), sunday.endInstant)
+        assertTrue(parser.parseDay(feed, LocalDate.of(2026, 3, 30), zone).isEmpty())
+    }
+
+    @Test
+    fun timedRecurrencePreservesLocalTimeAcrossDstAndHonorsCount() {
+        val feed = calendar("""
+            BEGIN:VEVENT
+            UID:dst-time
+            DTSTART;TZID=Europe/Berlin:20260322T090000
+            DTEND;TZID=Europe/Berlin:20260322T100000
+            RRULE:FREQ=WEEKLY;COUNT=2
+            SUMMARY:Sunday ride
+            END:VEVENT
+        """.trimIndent())
+        assertEquals(Instant.parse("2026-03-29T07:00:00Z"),
+            parser.parseDay(feed, LocalDate.of(2026, 3, 29), zone).single().startInstant)
+        assertTrue(parser.parseDay(feed, LocalDate.of(2026, 4, 5), zone).isEmpty())
+    }
+
+    @Test
+    fun movedAndCancelledOccurrencesReplaceOriginals() {
+        val feed = calendar("""
+            BEGIN:VEVENT
+            UID:exceptions
+            DTSTART:20260601T080000Z
+            DTEND:20260601T090000Z
+            RRULE:FREQ=DAILY;UNTIL=20260603T080000Z
+            SUMMARY:Original
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:exceptions
+            RECURRENCE-ID:20260602T080000Z
+            DTSTART:20260602T100000Z
+            DTEND:20260602T110000Z
+            SUMMARY:Moved
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:exceptions
+            RECURRENCE-ID:20260603T080000Z
+            DTSTART:20260603T080000Z
+            STATUS:CANCELLED
+            END:VEVENT
+        """.trimIndent())
+        assertEquals(listOf("Moved"), parser.parseDay(feed, LocalDate.of(2026, 6, 2), zone).map { it.title })
+        assertTrue(parser.parseDay(feed, LocalDate.of(2026, 6, 3), zone).isEmpty())
+        assertTrue(parser.parseDay(feed, LocalDate.of(2026, 6, 4), zone).isEmpty())
+    }
+
     private fun calendar(events: String): String =
         buildList {
             add("BEGIN:VCALENDAR")

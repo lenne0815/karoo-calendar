@@ -3,6 +3,8 @@
     <string name="field_calendar_day">Calendar Day</string>
     <string name="field_calendar_day_desc">Show today\'s Google Calendar agenda during a ride</string>
     <string name="calendar_url_hint">Private Google Calendar iCal URL</string>
+    <string name="select_calendar">Select calendar</string>
+    <string name="remove_calendar">Remove selected calendar</string>
     <string name="save_calendar_url">Save URL</string>
     <string name="refresh_calendar">Refresh</string>
     <string name="phone_setup_title">Phone setup</string>

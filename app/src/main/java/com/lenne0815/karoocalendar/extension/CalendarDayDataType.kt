@@ -60,9 +60,10 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
         var lastSignature: String? = null
 
         val job: Job = scope.launch {
+            var refreshJob: Job? = null
             while (isActive) {
-                if (repository.shouldRefresh()) {
-                    repository.refreshToday()
+                if (repository.shouldRefresh() && refreshJob?.isActive != true) {
+                    refreshJob = launch { repository.refreshToday(force = false) }
                 }
                 val snapshot = repository.snapshot()
                 val now = Instant.now()
@@ -74,12 +75,13 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
                             now = now,
                             zone = ZoneId.systemDefault(),
                             totalHeight = viewHeight,
+                            fullScreenRide = !config.preview && config.gridSize.second == 60,
                         )
                     }
                     emitter.updateView(remoteViews.remoteViews)
                     lastSignature = signature
                 }
-                delay(60_000)
+                delay(60_000 - System.currentTimeMillis() % 60_000)
             }
         }
         emitter.setCancellable { job.cancel() }
@@ -97,6 +99,7 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
                 append('|').append(event.id)
                 append('@').append(event.startEpochMillis)
                 append('-').append(event.endEpochMillis)
+                append(':').append(event.title).append(':').append(event.sourceNames)
             }
         }
 
@@ -106,6 +109,7 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
         now: Instant,
         zone: ZoneId,
         totalHeight: Dp,
+        fullScreenRide: Boolean,
     ) {
         val compact = totalHeight.value < 170f
         val allDayEvents = CalendarDisplay.allDayEvents(snapshot.events)
@@ -116,7 +120,8 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
                 .fillMaxSize()
                 .background(ColorProvider(BACKGROUND, BACKGROUND))
                 .clickable(actionStartActivity<MainActivity>())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                // Karoo overlays its ride status bar on the top of full-page graphics.
+                .padding(start = 8.dp, end = 8.dp, top = if (fullScreenRide) 30.dp else 6.dp, bottom = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Header(snapshot = snapshot, now = now, zone = zone)
@@ -170,7 +175,10 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
     private fun AllDayStrip(events: List<CalendarEvent>, compact: Boolean) {
         if (events.isEmpty()) return
         val limit = if (compact) 2 else 3
-        val visibleTitles = events.take(limit).joinToString(", ") { it.title }
+        val visibleTitles = events.take(limit).joinToString(", ") { event ->
+            val source = CalendarDisplay.eventSourceLabel(event)
+            if (source.isBlank()) event.title else "${event.title} ($source)"
+        }
         val overflow = if (events.size > limit) " +${events.size - limit}" else ""
         Row(
             modifier = GlanceModifier
@@ -212,6 +220,13 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
             contentAlignment = Alignment.Center,
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (event.sourceNames.isNotEmpty()) {
+                    Text(
+                        text = CalendarDisplay.eventSourceLabel(event),
+                        maxLines = 1,
+                        style = TextStyle(color = ColorProvider(Color.White, Color.White), fontSize = 11.sp),
+                    )
+                }
                 Text(
                     text = if (active) "NOW" else CalendarDisplay.eventTimeLabel(event, zone),
                     maxLines = 1,
@@ -257,7 +272,8 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
                 )
                 Spacer(GlanceModifier.width(6.dp))
                 Text(
-                    text = event.title,
+                    text = if (event.sourceNames.isEmpty()) event.title
+                        else "${event.title} (${CalendarDisplay.eventSourceLabel(event)})",
                     maxLines = 1,
                     style = TextStyle(
                         color = ColorProvider(Color.White, Color.White),
@@ -302,7 +318,7 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
 
     companion object {
         const val TYPE_ID = "DATATYPE_CALENDAR_DAY"
-        private const val RENDER_VERSION = 2
+        private const val RENDER_VERSION = 4
         private val BACKGROUND = Color(0xFF151515)
         private val PANEL = Color(0xFF2C2C2C)
         private val ACCENT = Color(0xFF20D39B)

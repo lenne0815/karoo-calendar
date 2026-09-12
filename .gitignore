@@ -1,5 +1,9 @@
 .artifacts/
 .gradle/
+.kotlin/
+.DS_Store
+output/playwright/
+.playwright-cli/
 build/
 app/build/
 local.properties

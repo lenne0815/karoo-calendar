@@ -1,19 +1,22 @@
 package com.lenne0815.karoocalendar.calendar
 
 import net.fortuna.ical4j.data.CalendarBuilder
+import net.fortuna.ical4j.model.Date
+import net.fortuna.ical4j.model.DateTime
+import net.fortuna.ical4j.model.Recur
+import net.fortuna.ical4j.model.TimeZoneRegistryFactory
+import net.fortuna.ical4j.model.parameter.Value
 import java.io.StringReader
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
-import kotlin.math.max
 
 class IcsParser {
     fun parseDay(ics: String, day: LocalDate, displayZone: ZoneId): List<CalendarEvent> {
@@ -97,35 +100,37 @@ class IcsParser {
             }
         }
 
-        val out = mutableListOf<CalendarEvent>()
-        val duration = Duration.between(seed.start, seed.end).takeIf { !it.isNegative && !it.isZero }
-            ?: if (seed.allDay) Duration.ofDays(1) else Duration.ofHours(1)
-        val extraDays = max(1L, duration.toDays())
-        var date = seed.start.toLocalDate()
-        val lastDate = firstDay.plusDays(dayCount.toLong() + extraDays + 1L)
-        var scannedDays = 0
-        var matchedOccurrences = 0
+        val duration = Duration.between(seed.start, seed.end)
+        val allDayLength = ChronoUnit.DAYS.between(seed.start.toLocalDate(), seed.end.toLocalDate())
+        val zone = TimeZoneRegistryFactory.getInstance().createRegistry()
+            .getTimeZone(if (seed.start.zone == ZoneOffset.UTC) "Etc/UTC" else seed.start.zone.id)
+        fun recurrenceDate(value: ZonedDateTime): Date =
+            if (seed.allDay) Date(value.toLocalDate().format(DATE_FORMATTER))
+            else DateTime(java.util.Date.from(value.toInstant()), requireNotNull(zone))
 
-        while (!date.isAfter(lastDate) && scannedDays < MAX_SCAN_DAYS) {
-            val candidateStart = candidateStart(seed, date)
-            if (!candidateStart.toInstant().isBefore(seed.start.toInstant()) && matchesRule(rule, seed.start.toLocalDate(), date)) {
-                val until = rule.until
-                if (until != null && candidateStart.toInstant().isAfter(until)) break
-                matchedOccurrences += 1
-                if (rule.count == null || matchedOccurrences <= rule.count) {
-                    val candidateEnd = candidateStart.plus(duration)
-                    val key = occurrenceKey(candidateStart, seed.allDay)
-                    if (key !in exclusions && overlaps(candidateStart, candidateEnd, targetStart, targetEnd)) {
-                        out += seed.copy(start = candidateStart, end = candidateEnd).toCalendarEvent(key)
-                    }
-                } else {
-                    break
-                }
+        val dates = rule.getDates(
+            recurrenceDate(seed.start),
+            recurrenceDate(targetStart.minusDays(duration.toDays() + 2).withZoneSameInstant(seed.start.zone)),
+            recurrenceDate(targetEnd.withZoneSameInstant(seed.start.zone).plusDays(1)),
+            if (seed.allDay) Value.DATE else Value.DATE_TIME,
+            MAX_OCCURRENCES + 1,
+        )
+        require(dates.size <= MAX_OCCURRENCES) { "Too many calendar occurrences" }
+        return dates.mapNotNull { date ->
+            val start = if (seed.allDay) {
+                LocalDate.parse(date.toString(), DATE_FORMATTER).atStartOfDay(displayZone)
+            } else {
+                Instant.ofEpochMilli(date.time).atZone(seed.start.zone)
             }
-            date = date.plusDays(1)
-            scannedDays += 1
+            // All-day lengths count local dates, not 24-hour blocks across a DST boundary.
+            val end = if (seed.allDay) start.plusDays(allDayLength) else start.plus(duration)
+            val key = occurrenceKey(start, seed.allDay)
+            if (key !in exclusions && overlaps(start, end, targetStart, targetEnd)) {
+                seed.copy(start = start, end = end).toCalendarEvent(key)
+            } else {
+                null
+            }
         }
-        return out
     }
 
     private fun addToDays(
@@ -184,7 +189,7 @@ class IcsParser {
             end = properties.firstOrNull { it.name == "DTEND" },
             duration = properties.firstOrNull { it.name == "DURATION" }?.value?.let(::parseDuration),
             status = properties.firstOrNull { it.name == "STATUS" }?.value?.uppercase(Locale.US),
-            rrule = properties.firstOrNull { it.name == "RRULE" }?.value?.let(::parseRRule),
+            rrule = properties.firstOrNull { it.name == "RRULE" }?.value?.let(::Recur),
             exDates = properties.filter { it.name == "EXDATE" },
             recurrenceId = properties.firstOrNull { it.name == "RECURRENCE-ID" },
         )
@@ -246,34 +251,6 @@ class IcsParser {
         }.getOrNull()
     }
 
-    private fun parseRRule(value: String): RecurrenceRule {
-        val map = value.split(';')
-            .mapNotNull { part ->
-                val index = part.indexOf('=')
-                if (index <= 0) null else part.substring(0, index).uppercase(Locale.US) to part.substring(index + 1)
-            }
-            .toMap()
-        return RecurrenceRule(
-            freq = map["FREQ"]?.uppercase(Locale.US).orEmpty(),
-            interval = map["INTERVAL"]?.toIntOrNull()?.coerceAtLeast(1) ?: 1,
-            count = map["COUNT"]?.toIntOrNull(),
-            until = map["UNTIL"]?.let { parseUntil(it) },
-            byDays = map["BYDAY"]?.split(',')?.mapNotNull { parseDayOfWeek(it) }?.toSet().orEmpty(),
-            byMonthDays = map["BYMONTHDAY"]?.split(',')?.mapNotNull { it.toIntOrNull() }?.toSet().orEmpty(),
-            weekStart = parseDayOfWeek(map["WKST"].orEmpty()) ?: java.time.DayOfWeek.MONDAY,
-        )
-    }
-
-    private fun parseUntil(value: String): Instant? = runCatching {
-        if (DATE_ONLY.matches(value)) {
-            LocalDate.parse(value, DATE_FORMATTER).plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant()
-        } else {
-            val noUtc = value.removeSuffix("Z")
-            val formatter = if (noUtc.length == 13) DATE_TIME_NO_SECONDS_FORMATTER else DATE_TIME_FORMATTER
-            LocalDateTime.parse(noUtc, formatter).atZone(if (value.endsWith("Z")) ZoneOffset.UTC else ZoneId.systemDefault()).toInstant()
-        }
-    }.getOrNull()
-
     private fun parseDuration(value: String): Duration? = runCatching {
         if (value.startsWith("P") && value.endsWith("W")) {
             Duration.ofDays(value.substring(1, value.length - 1).toLong() * 7L)
@@ -281,47 +258,6 @@ class IcsParser {
             Duration.parse(value)
         }
     }.getOrNull()
-
-    private fun matchesRule(rule: RecurrenceRule, seedDate: LocalDate, candidate: LocalDate): Boolean {
-        if (candidate.isBefore(seedDate)) return false
-        return when (rule.freq) {
-            "DAILY" -> {
-                val days = ChronoUnit.DAYS.between(seedDate, candidate)
-                days % rule.interval == 0L && (rule.byDays.isEmpty() || candidate.dayOfWeek in rule.byDays)
-            }
-            "WEEKLY" -> {
-                val weeks = ChronoUnit.WEEKS.between(weekStart(seedDate, rule.weekStart), weekStart(candidate, rule.weekStart))
-                weeks % rule.interval == 0L && candidate.dayOfWeek in (rule.byDays.ifEmpty { setOf(seedDate.dayOfWeek) })
-            }
-            "MONTHLY" -> {
-                val months = ChronoUnit.MONTHS.between(seedDate.withDayOfMonth(1), candidate.withDayOfMonth(1))
-                months % rule.interval == 0L && if (rule.byMonthDays.isNotEmpty()) {
-                    candidate.dayOfMonth in rule.byMonthDays
-                } else {
-                    candidate.dayOfMonth == seedDate.dayOfMonth
-                }
-            }
-            "YEARLY" -> {
-                val years = ChronoUnit.YEARS.between(seedDate.withDayOfYear(1), candidate.withDayOfYear(1))
-                years % rule.interval == 0L &&
-                    candidate.month == seedDate.month &&
-                    candidate.dayOfMonth == seedDate.dayOfMonth
-            }
-            else -> candidate == seedDate
-        }
-    }
-
-    private fun candidateStart(seed: EventSeed, date: LocalDate): ZonedDateTime =
-        if (seed.allDay) {
-            date.atStartOfDay(seed.start.zone)
-        } else {
-            ZonedDateTime.of(date, seed.start.toLocalTime(), seed.start.zone)
-        }
-
-    private fun weekStart(date: LocalDate, start: java.time.DayOfWeek): LocalDate {
-        val delta = (date.dayOfWeek.value - start.value + 7) % 7
-        return date.minusDays(delta.toLong())
-    }
 
     private fun overlaps(start: ZonedDateTime, end: ZonedDateTime, targetStart: ZonedDateTime, targetEnd: ZonedDateTime): Boolean =
         start.toInstant().isBefore(targetEnd.toInstant()) && end.toInstant().isAfter(targetStart.toInstant())
@@ -373,20 +309,6 @@ class IcsParser {
             .replace("\\;", ";")
             .replace("\\\\", "\\")
 
-    private fun parseDayOfWeek(value: String): java.time.DayOfWeek? {
-        val token = value.takeLast(2).uppercase(Locale.US)
-        return when (token) {
-            "MO" -> java.time.DayOfWeek.MONDAY
-            "TU" -> java.time.DayOfWeek.TUESDAY
-            "WE" -> java.time.DayOfWeek.WEDNESDAY
-            "TH" -> java.time.DayOfWeek.THURSDAY
-            "FR" -> java.time.DayOfWeek.FRIDAY
-            "SA" -> java.time.DayOfWeek.SATURDAY
-            "SU" -> java.time.DayOfWeek.SUNDAY
-            else -> null
-        }
-    }
-
     private data class IcsProperty(
         val name: String,
         val params: Map<String, String>,
@@ -405,7 +327,7 @@ class IcsParser {
         val end: IcsProperty?,
         val duration: Duration?,
         val status: String?,
-        val rrule: RecurrenceRule?,
+        val rrule: Recur?,
         val exDates: List<IcsProperty>,
         val recurrenceId: IcsProperty?,
     ) {
@@ -420,18 +342,8 @@ class IcsParser {
         val allDay: Boolean,
     )
 
-    private data class RecurrenceRule(
-        val freq: String,
-        val interval: Int,
-        val count: Int?,
-        val until: Instant?,
-        val byDays: Set<java.time.DayOfWeek>,
-        val byMonthDays: Set<Int>,
-        val weekStart: java.time.DayOfWeek,
-    )
-
     companion object {
-        private const val MAX_SCAN_DAYS = 80_000
+        private const val MAX_OCCURRENCES = 10_000
         private val DATE_ONLY = Regex("\\d{8}")
         private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.BASIC_ISO_DATE
         private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.US)
