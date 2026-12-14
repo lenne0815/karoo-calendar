@@ -1,5 +1,10 @@
 <resources>
     <string name="app_name">Karoo Calendar</string>
+    <string name="missing_url">Paste an HTTPS iCal URL first</string>
+    <string name="refreshing">Refreshing calendar&#8230;</string>
+    <string name="today">Today, %1$s</string>
+    <string name="agenda_incomplete">Agenda incomplete</string>
+    <string name="no_events">No events today</string>
     <string name="field_calendar_day">Calendar Day</string>
     <string name="field_calendar_day_desc">Show today\'s Google Calendar agenda during a ride</string>
     <string name="calendar_url_hint">Private Google Calendar iCal URL</string>

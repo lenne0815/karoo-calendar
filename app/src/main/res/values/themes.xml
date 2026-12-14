@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.KarooCalendar" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <style name="Theme.KarooCalendar" parent="Theme.AppCompat.NoActionBar">
         <item name="colorPrimary">@color/karoo_dark</item>
         <item name="colorPrimaryDark">@color/karoo_dark</item>
         <item name="colorAccent">@color/karoo_green</item>

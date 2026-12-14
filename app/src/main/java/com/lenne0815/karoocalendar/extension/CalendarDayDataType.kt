@@ -40,68 +40,62 @@ import io.hammerhead.karooext.models.ViewConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 
 @OptIn(ExperimentalGlanceRemoteViewsApi::class)
-class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) {
+class CalendarDayDataType(
+    extension: String,
+    private val createRepository: (Context) -> CalendarRepository = ::CalendarRepository,
+) : DataTypeImpl(extension, TYPE_ID) {
     private val glance = GlanceRemoteViews()
 
     override fun startView(context: Context, config: ViewConfig, emitter: ViewEmitter) {
         emitter.onNext(UpdateGraphicConfig(showHeader = false))
-        val repository = CalendarRepository(context)
+        val repository = createRepository(context)
         val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
         val viewWidth = (config.viewSize.first / density).dp
         val viewHeight = (config.viewSize.second / density).dp
         val scope = CoroutineScope(Dispatchers.IO)
-        var lastSignature: String? = null
+        val refreshed = Channel<Unit>(Channel.CONFLATED)
 
         val job: Job = scope.launch {
             var refreshJob: Job? = null
             while (isActive) {
                 if (repository.shouldRefresh() && refreshJob?.isActive != true) {
-                    refreshJob = launch { repository.refreshToday(force = false) }
+                    refreshJob = launch {
+                        repository.refreshToday(force = false)
+                        refreshed.trySend(Unit)
+                    }
                 }
                 val snapshot = repository.snapshot()
                 val now = Instant.now()
-                val signature = signature(snapshot, now)
-                if (signature != lastSignature) {
-                    val remoteViews = glance.compose(context, DpSize(viewWidth, viewHeight)) {
-                        CalendarField(
-                            snapshot = snapshot,
-                            now = now,
-                            zone = ZoneId.systemDefault(),
-                            totalHeight = viewHeight,
-                            fullScreenRide = !config.preview && config.gridSize.second == 60,
-                        )
-                    }
-                    emitter.updateView(remoteViews.remoteViews)
-                    lastSignature = signature
+                val remoteViews = glance.compose(context, DpSize(viewWidth, viewHeight)) {
+                    CalendarField(
+                        snapshot = snapshot,
+                        now = now,
+                        zone = ZoneId.systemDefault(),
+                        totalHeight = viewHeight,
+                        fullScreenRide = !config.preview && config.gridSize.second == 60,
+                    )
                 }
-                delay(60_000 - System.currentTimeMillis() % 60_000)
+                emitter.updateView(remoteViews.remoteViews)
+                // Karoo's ViewEmitter drops updates less than 900 ms apart.
+                val minute = now.epochSecond / 60
+                delay(1_000L)
+                val currentMillis = System.currentTimeMillis()
+                if (currentMillis / 60_000L != minute) continue
+                // Render a completed sync immediately, even if the next minute is still far away.
+                withTimeoutOrNull(60_000L - currentMillis % 60_000L) { refreshed.receive() }
             }
         }
         emitter.setCancellable { job.cancel() }
     }
-
-    private fun signature(snapshot: AgendaSnapshot, now: Instant): String =
-        buildString {
-            append(RENDER_VERSION)
-            append('|').append(now.toEpochMilli() / 60_000L)
-            append('|').append(snapshot.dayIso)
-            append('|').append(snapshot.lastSyncMillis)
-            append('|').append(snapshot.lastError)
-            append('|').append(snapshot.configured)
-            snapshot.events.forEach { event ->
-                append('|').append(event.id)
-                append('@').append(event.startEpochMillis)
-                append('-').append(event.endEpochMillis)
-                append(':').append(event.title).append(':').append(event.sourceNames)
-            }
-        }
 
     @Composable
     private fun CalendarField(
@@ -301,6 +295,7 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
             Text(
                 text = when {
                     !snapshot.configured -> "OPEN APP TO SET CALENDAR"
+                    snapshot.missingDay -> "AGENDA INCOMPLETE"
                     hasTimedEvents -> "NO MORE TIMED EVENTS"
                     hasAllDayEvents -> "NO TIMED EVENTS"
                     else -> "NO EVENTS TODAY"
@@ -318,7 +313,6 @@ class CalendarDayDataType(extension: String) : DataTypeImpl(extension, TYPE_ID) 
 
     companion object {
         const val TYPE_ID = "DATATYPE_CALENDAR_DAY"
-        private const val RENDER_VERSION = 4
         private val BACKGROUND = Color(0xFF151515)
         private val PANEL = Color(0xFF2C2C2C)
         private val ACCENT = Color(0xFF20D39B)

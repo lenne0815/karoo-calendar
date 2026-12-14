@@ -42,7 +42,9 @@ class SetupWebServerTest {
             }
 
             assertEquals(200, post.responseCode)
-            assertTrue(post.inputStream.reader().readText().contains("Saved on Karoo."))
+            val confirmation = post.inputStream.reader().readText()
+            assertTrue(confirmation.contains("Saved on Karoo."))
+            assertTrue(!confirmation.contains("Back</a>"))
             assertTrue(saved.await(2, TimeUnit.SECONDS))
             assertEquals(calendarUrl, savedUrl)
             assertEquals(1, savedCallbackCount)

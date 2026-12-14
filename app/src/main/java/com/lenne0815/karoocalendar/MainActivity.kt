@@ -13,14 +13,17 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.lenne0815.karoocalendar.calendar.AgendaSnapshot
 import com.lenne0815.karoocalendar.calendar.CalendarDisplay
-import com.lenne0815.karoocalendar.calendar.CalendarEvent
 import com.lenne0815.karoocalendar.calendar.CalendarRepository
 import com.lenne0815.karoocalendar.setup.LocalNetwork
 import com.lenne0815.karoocalendar.setup.QrCodeBitmap
 import com.lenne0815.karoocalendar.setup.SetupWebServer
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -83,11 +86,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val seeded = seedDebugUrlIfPresent()
-        render(repository.snapshot())
+        if (seedDebugUrlIfPresent()) refreshCalendar()
         updateSetupServerUi()
-        if (seeded || repository.shouldRefresh()) {
-            refreshCalendar()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (isActive) {
+                    render(repository.snapshot())
+                    if (repository.shouldRefresh()) refreshCalendar(force = false)
+                    delay(60_000L - System.currentTimeMillis() % 60_000L)
+                }
+            }
         }
     }
 
@@ -101,7 +109,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        render(repository.snapshot())
         if (setupWebServer != null) {
             updateSetupServerUi()
         }
@@ -204,7 +211,7 @@ class MainActivity : AppCompatActivity() {
     private fun saveUrlFromInput() {
         val value = urlInput.text?.toString()?.trim().orEmpty()
         if (value.isBlank()) {
-            statusView.text = "Paste an https iCal URL first"
+            statusView.setText(R.string.missing_url)
             return
         }
         runCatching {
@@ -218,18 +225,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshCalendar(replaceRunning: Boolean = false) {
+    private fun refreshCalendar(replaceRunning: Boolean = false, force: Boolean = true) {
         val previous = refreshJob
         if (previous?.isActive == true && !replaceRunning) return
         previous?.cancel()
         refreshJob = lifecycleScope.launch {
             previous?.join()
             setRefreshing(true)
-            statusView.text = "Refreshing calendar..."
+            statusView.setText(R.string.refreshing)
             try {
-                render(repository.refreshToday())
+                repository.refreshToday(force)
             } finally {
                 setRefreshing(false)
+                render(repository.snapshot())
             }
         }
     }
@@ -247,18 +255,21 @@ class MainActivity : AppCompatActivity() {
         } else {
             "No private iCal URL saved"
         }
-        statusView.text = CalendarDisplay.statusLabel(snapshot, now, zone)
-        nowView.text = "Today, ${LocalDate.now(zone).format(DateTimeFormatter.ofPattern("EEE d MMM", Locale.getDefault()))}"
-        renderEvents(snapshot.events, zone, now)
+        if (refreshButton.isEnabled) statusView.text = CalendarDisplay.statusLabel(snapshot, now, zone)
+        nowView.text = getString(R.string.today, LocalDate.parse(snapshot.dayIso)
+            .format(DateTimeFormatter.ofPattern("EEE d MMM", Locale.getDefault())))
+        renderEvents(snapshot, zone, now)
     }
 
-    private fun renderEvents(events: List<CalendarEvent>, zone: ZoneId, now: Instant) {
+    private fun renderEvents(snapshot: AgendaSnapshot, zone: ZoneId, now: Instant) {
         eventsLayout.removeAllViews()
-        if (events.isEmpty()) {
-            eventsLayout.addView(eventView("No events today", "The cached agenda for today is empty.", false))
+        if (!snapshot.configured) return
+        if (snapshot.events.isEmpty()) {
+            val title = if (snapshot.missingDay) R.string.agenda_incomplete else R.string.no_events
+            eventsLayout.addView(eventView(getString(title), "", false))
             return
         }
-        events.forEach { event ->
+        snapshot.events.forEach { event ->
             val active = CalendarDisplay.isNowEvent(event, now)
             eventsLayout.addView(
                 eventView(
@@ -296,7 +307,7 @@ class MainActivity : AppCompatActivity() {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             maxLines = 2
         }
-        container.addView(timeView)
+        if (subtitle.isNotEmpty()) container.addView(timeView)
         container.addView(titleView)
         return container
     }

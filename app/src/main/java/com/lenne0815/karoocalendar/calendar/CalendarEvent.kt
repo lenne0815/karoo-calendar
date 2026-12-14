@@ -35,6 +35,8 @@ data class AgendaSnapshot(
     val configured: Boolean,
     val calendars: List<CalendarSyncStatus> = emptyList(),
 ) {
+    val missingDay: Boolean get() = calendars.any { !it.hasDay }
+
     companion object {
         fun empty(dayIso: String, configured: Boolean, lastError: String? = null): AgendaSnapshot =
             AgendaSnapshot(dayIso, emptyList(), 0L, lastError, configured)
@@ -46,6 +48,7 @@ data class CalendarSyncStatus(
     val name: String,
     val lastSyncMillis: Long,
     val lastError: String?,
+    val hasDay: Boolean = lastSyncMillis > 0,
 )
 
 data class CalendarSetupChange(
@@ -57,7 +60,7 @@ data class CalendarSetupChange(
 
 object CalendarDisplay {
     private val timeFormatter: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
+        DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
     fun eventTimeLabel(event: CalendarEvent, zone: ZoneId): String {
         if (event.allDay) return "All day"
@@ -97,13 +100,14 @@ object CalendarDisplay {
     fun statusLabel(snapshot: AgendaSnapshot, now: Instant, zone: ZoneId): String {
         if (snapshot.calendars.size > 1) {
             return snapshot.calendars.joinToString("\n") { calendar ->
-                val single = AgendaSnapshot(snapshot.dayIso, emptyList(), calendar.lastSyncMillis, calendar.lastError, true)
+                val single = AgendaSnapshot(snapshot.dayIso, emptyList(), calendar.lastSyncMillis, calendar.lastError, true, listOf(calendar))
                 "${calendar.name}: ${rideSyncIndicator(single, now, zone)}"
             }
         }
         if (!snapshot.configured) return "No calendar configured"
         if (snapshot.lastSyncMillis <= 0L && snapshot.lastError != null) return snapshot.lastError
         if (snapshot.lastSyncMillis <= 0L) return "Not synced yet"
+        if (snapshot.missingDay) return "No cached data for today"
         val syncTime = Instant.ofEpochMilli(snapshot.lastSyncMillis).atZone(zone).format(timeFormatter)
         val stale = now.toEpochMilli() - snapshot.lastSyncMillis > 30L * 60L * 1000L
         return when {
@@ -116,6 +120,7 @@ object CalendarDisplay {
     fun rideSyncIndicator(snapshot: AgendaSnapshot, now: Instant, zone: ZoneId): String {
         if (!snapshot.configured) return "NO CAL"
         if (snapshot.lastSyncMillis <= 0L) return "NO SYNC"
+        if (snapshot.missingDay && snapshot.calendars.none { it.hasDay }) return "NO DATA"
         val syncDateTime = Instant.ofEpochMilli(snapshot.lastSyncMillis).atZone(zone)
         val time = syncDateTime.format(timeFormatter)
         val datePrefix = if (syncDateTime.toLocalDate() == now.atZone(zone).toLocalDate()) {
@@ -125,7 +130,7 @@ object CalendarDisplay {
         }
         val stale = now.toEpochMilli() - snapshot.lastSyncMillis > 30L * 60L * 1000L
         val prefix = when {
-            snapshot.calendars.size > 1 && snapshot.calendars.any { it.lastSyncMillis <= 0L } -> "PARTIAL"
+            snapshot.missingDay -> "PARTIAL"
             snapshot.lastError != null -> "CACHE"
             stale -> "STALE"
             else -> "SYNC"

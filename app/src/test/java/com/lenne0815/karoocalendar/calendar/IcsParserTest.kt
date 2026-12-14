@@ -265,6 +265,70 @@ class IcsParserTest {
         assertTrue(parser.parseDay(feed, LocalDate.of(2026, 6, 4), zone).isEmpty())
     }
 
+    @Test
+    fun allDayDurationUsesCalendarDaysAcrossBothClockChanges() {
+        for (date in listOf("20260329", "20261025")) {
+            val day = LocalDate.parse(date, java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+            val body = calendar("BEGIN:VEVENT\nUID:day\nDTSTART;VALUE=DATE:$date\nDURATION:P1D\nEND:VEVENT")
+            val event = parser.parseDay(body, day, zone).single()
+            assertEquals(day.plusDays(1).atStartOfDay(zone).toInstant(), event.endInstant)
+            assertTrue(parser.parseDay(body, day.plusDays(1), zone).isEmpty())
+        }
+    }
+
+    @Test
+    fun cancellationWithoutDtStartStillSuppressesOccurrence() {
+        val body = calendar("""
+            BEGIN:VEVENT
+            UID:series
+            DTSTART:20260622T080000Z
+            RRULE:FREQ=DAILY;COUNT=2
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:series
+            RECURRENCE-ID:20260623T080000Z
+            STATUS:CANCELLED
+            END:VEVENT
+        """.trimIndent())
+        assertTrue(parser.parseDay(body, LocalDate.of(2026, 6, 23), zone).isEmpty())
+    }
+
+    @Test
+    fun additionalDatesRespectExclusionsAndDurationAndDoNotDuplicateTheSeed() {
+        val body = calendar("""
+            BEGIN:VEVENT
+            UID:extras
+            DTSTART:20260622T080000Z
+            DTEND:20260622T083000Z
+            RDATE:20260622T080000Z,20260623T080000Z,20260624T080000Z
+            EXDATE:20260623T080000Z
+            END:VEVENT
+        """.trimIndent())
+        val days = parser.parseDays(body, LocalDate.of(2026, 6, 22), 3, zone)
+        assertEquals(listOf(1, 0, 1), days.values.map { it.size })
+        assertEquals(Instant.parse("2026-06-24T08:30:00Z"), days.values.last().single().endInstant)
+    }
+
+    @Test
+    fun alarmDurationAndTitleAreNotEventProperties() {
+        val body = calendar("""
+            BEGIN:VEVENT
+            UID:alarm
+            DTSTART;VALUE=DATE:20260622
+            BEGIN:VALARM
+            TRIGGER:-PT15M
+            ACTION:EMAIL
+            SUMMARY:Reminder
+            DURATION:PT10M
+            REPEAT:2
+            END:VALARM
+            END:VEVENT
+        """.trimIndent())
+        val event = parser.parseDay(body, LocalDate.of(2026, 6, 22), zone).single()
+        assertEquals("Untitled", event.title)
+        assertEquals(Instant.parse("2026-06-22T22:00:00Z"), event.endInstant)
+    }
+
     private fun calendar(events: String): String =
         buildList {
             add("BEGIN:VCALENDAR")

@@ -221,6 +221,28 @@ class CalendarRepositoryTest {
         assertEquals(1, repository.snapshot().calendars.single().slot)
     }
 
+    @Test
+    fun expiredCacheDoesNotReportTodaysAgendaAsAvailable() = runBlocking {
+        val prefs = memoryPreferences()
+        val client = object : CalendarIcsClient { override suspend fun fetch(url: String) = feed }
+        val repository = CalendarRepository(prefs, clock, client)
+        repository.saveCalendarUrl(firstUrl)
+        repository.refreshToday()
+        val later = Clock.offset(clock, java.time.Duration.ofDays(8))
+        val snapshot = CalendarRepository(prefs, later, client).snapshot()
+        assertEquals("NO DATA", CalendarDisplay.rideSyncIndicator(snapshot, later.instant(), later.zone))
+    }
+
+    @Test
+    fun renameDoesNotEraseFailedSyncOrBypassRetryInterval() = runBlocking {
+        val repository = repository { throw IOException() }
+        repository.saveCalendarUrl(firstUrl)
+        repository.refreshToday()
+        repository.saveCalendars(listOf(CalendarSetupChange(1, name = "Home")))
+        assertEquals("IOException", repository.snapshot().lastError)
+        assertFalse(repository.shouldRefresh())
+    }
+
     private fun repository(fetch: suspend () -> String) = CalendarRepository(
         memoryPreferences(), clock,
         object : CalendarIcsClient { override suspend fun fetch(url: String) = fetch() },

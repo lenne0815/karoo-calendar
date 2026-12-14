@@ -2,6 +2,8 @@ package com.lenne0815.karoocalendar.calendar
 
 import net.fortuna.ical4j.data.CalendarBuilder
 import net.fortuna.ical4j.model.Date
+import net.fortuna.ical4j.model.Property
+import net.fortuna.ical4j.model.component.VEvent
 import net.fortuna.ical4j.model.DateTime
 import net.fortuna.ical4j.model.Recur
 import net.fortuna.ical4j.model.TimeZoneRegistryFactory
@@ -30,8 +32,8 @@ class IcsParser {
         displayZone: ZoneId,
     ): Map<String, List<CalendarEvent>> {
         require(dayCount > 0) { "dayCount must be positive" }
-        CalendarBuilder().build(StringReader(ics))
-        val rawEvents = parseRawEvents(ics)
+        val calendar = CalendarBuilder().build(StringReader(ics))
+        val rawEvents = calendar.components.filterIsInstance<VEvent>().mapNotNull { toRawEvent(it.properties) }
         val exceptionEvents = rawEvents.filter { it.recurrenceId != null }.groupBy { it.uid }
         val parsed = buildMap<String, MutableList<CalendarEvent>> {
             repeat(dayCount) { offset ->
@@ -61,7 +63,7 @@ class IcsParser {
                 addToDays(
                     parsed,
                     expandRawEvent(
-                        raw.copy(rrule = null, exDates = emptyList()),
+                        raw.copy(rrule = null, exDates = emptyList(), rDates = emptyList()),
                         firstDay,
                         dayCount,
                         displayZone,
@@ -90,18 +92,34 @@ class IcsParser {
         val seed = raw.toSeed(displayZone) ?: return emptyList()
         val targetStart = firstDay.atStartOfDay(displayZone)
         val targetEnd = firstDay.plusDays(dayCount.toLong()).atStartOfDay(displayZone)
-        val rule = raw.rrule
-        if (rule == null) {
-            if (occurrenceKey(seed.start, seed.allDay) in exclusions) return emptyList()
-            return if (overlaps(seed.start, seed.end, targetStart, targetEnd)) {
-                listOf(seed.toCalendarEvent(occurrenceKey(seed.start, seed.allDay)))
-            } else {
-                emptyList()
-            }
-        }
-
         val duration = Duration.between(seed.start, seed.end)
         val allDayLength = ChronoUnit.DAYS.between(seed.start.toLocalDate(), seed.end.toLocalDate())
+        val occurrences = mutableListOf(seed.start)
+        raw.rDates.forEach { prop ->
+            for (value in prop.value.split(',')) {
+                val date = parseDateValue(prop, displayZone, value) ?: continue
+                if (date.allDay == seed.allDay) occurrences.add(date.zoned)
+            }
+        }
+        raw.rrule?.let { rule ->
+            occurrences.addAll(recurrenceStarts(rule, seed, targetStart, targetEnd, duration))
+        }
+        return occurrences.distinctBy { occurrenceKey(it, seed.allDay) }.mapNotNull { start ->
+            val end = if (seed.allDay) start.plusDays(allDayLength) else start.plus(duration)
+            val key = occurrenceKey(start, seed.allDay)
+            if (key !in exclusions && overlaps(start, end, targetStart, targetEnd)) {
+                seed.copy(start = start, end = end).toCalendarEvent(key)
+            } else null
+        }
+    }
+
+    private fun recurrenceStarts(
+        rule: Recur,
+        seed: EventSeed,
+        targetStart: ZonedDateTime,
+        targetEnd: ZonedDateTime,
+        duration: Duration,
+    ): List<ZonedDateTime> {
         val zone = TimeZoneRegistryFactory.getInstance().createRegistry()
             .getTimeZone(if (seed.start.zone == ZoneOffset.UTC) "Etc/UTC" else seed.start.zone.id)
         fun recurrenceDate(value: ZonedDateTime): Date =
@@ -116,19 +134,11 @@ class IcsParser {
             MAX_OCCURRENCES + 1,
         )
         require(dates.size <= MAX_OCCURRENCES) { "Too many calendar occurrences" }
-        return dates.mapNotNull { date ->
-            val start = if (seed.allDay) {
-                LocalDate.parse(date.toString(), DATE_FORMATTER).atStartOfDay(displayZone)
+        return dates.map { date ->
+            if (seed.allDay) {
+                LocalDate.parse(date.toString(), DATE_FORMATTER).atStartOfDay(seed.start.zone)
             } else {
                 Instant.ofEpochMilli(date.time).atZone(seed.start.zone)
-            }
-            // All-day lengths count local dates, not 24-hour blocks across a DST boundary.
-            val end = if (seed.allDay) start.plusDays(allDayLength) else start.plus(duration)
-            val key = occurrenceKey(start, seed.allDay)
-            if (key !in exclusions && overlaps(start, end, targetStart, targetEnd)) {
-                seed.copy(start = start, end = end).toCalendarEvent(key)
-            } else {
-                null
             }
         }
     }
@@ -152,46 +162,24 @@ class IcsParser {
         }
     }
 
-    private fun parseRawEvents(ics: String): List<RawEvent> {
-        val events = mutableListOf<RawEvent>()
-        var insideEvent = false
-        val current = mutableListOf<IcsProperty>()
-        unfold(ics).forEach { line ->
-            when (line.uppercase(Locale.US)) {
-                "BEGIN:VEVENT" -> {
-                    insideEvent = true
-                    current.clear()
-                }
-                "END:VEVENT" -> {
-                    if (insideEvent) {
-                        toRawEvent(current.toList())?.let(events::add)
-                    }
-                    insideEvent = false
-                    current.clear()
-                }
-                else -> if (insideEvent) {
-                    parseProperty(line)?.let(current::add)
-                }
-            }
-        }
-        return events
-    }
-
-    private fun toRawEvent(properties: List<IcsProperty>): RawEvent? {
-        val start = properties.firstOrNull { it.name == "DTSTART" } ?: return null
-        val uid = properties.firstOrNull { it.name == "UID" }?.decodedValue()?.ifBlank { null }
-            ?: "${start.value}-${properties.firstOrNull { it.name == "SUMMARY" }?.value.orEmpty()}"
+    private fun toRawEvent(properties: List<Property>): RawEvent? {
+        fun field(name: String) = properties.firstOrNull { it.name == name }
+        val status = field("STATUS")?.value?.uppercase(Locale.US)
+        val recurrenceId = field("RECURRENCE-ID")
+        // A cancelled instance may only carry the original occurrence time.
+        val start = field("DTSTART") ?: recurrenceId?.takeIf { status == "CANCELLED" } ?: return null
+        val title = field("SUMMARY")?.value?.trim().orEmpty().ifBlank { "Untitled" }
         return RawEvent(
-            uid = uid,
-            title = properties.firstOrNull { it.name == "SUMMARY" }?.decodedValue()?.trim().orEmpty()
-                .ifBlank { "Untitled" },
+            uid = field("UID")?.value?.ifBlank { null } ?: "${start.value}-$title",
+            title = title,
             start = start,
-            end = properties.firstOrNull { it.name == "DTEND" },
-            duration = properties.firstOrNull { it.name == "DURATION" }?.value?.let(::parseDuration),
-            status = properties.firstOrNull { it.name == "STATUS" }?.value?.uppercase(Locale.US),
-            rrule = properties.firstOrNull { it.name == "RRULE" }?.value?.let(::Recur),
+            end = field("DTEND"),
+            duration = field("DURATION")?.value?.let(::parseDuration),
+            status = status,
+            rrule = field("RRULE")?.value?.let(::Recur),
+            rDates = properties.filter { it.name == "RDATE" },
             exDates = properties.filter { it.name == "EXDATE" },
-            recurrenceId = properties.firstOrNull { it.name == "RECURRENCE-ID" },
+            recurrenceId = recurrenceId,
         )
     }
 
@@ -200,6 +188,7 @@ class IcsParser {
         val startZoned = startValue.zoned
         val endZoned = when {
             end != null -> parseDateValue(end, displayZone)?.zoned
+            duration != null && startValue.allDay -> startZoned.plusDays(duration.toDays())
             duration != null -> startZoned.plus(duration)
             startValue.allDay -> startZoned.plusDays(1)
             else -> startZoned.plusHours(1)
@@ -219,7 +208,7 @@ class IcsParser {
     private fun RawEvent.exDateKeys(displayZone: ZoneId): Set<String> =
         exDates.flatMap { prop ->
             prop.value.split(',').mapNotNull { value ->
-                parseDateValue(prop.copy(value = value), displayZone)?.let { dateValue ->
+                parseDateValue(prop, displayZone, value)?.let { dateValue ->
                     occurrenceKey(dateValue.zoned, dateValue.allDay)
                 }
             }
@@ -230,9 +219,10 @@ class IcsParser {
             parseDateValue(prop, displayZone)?.let { occurrenceKey(it.zoned, it.allDay) }
         }
 
-    private fun parseDateValue(prop: IcsProperty, displayZone: ZoneId): DateValue? {
-        val value = prop.value.trim()
-        val isDate = prop.params["VALUE"]?.equals("DATE", ignoreCase = true) == true || DATE_ONLY.matches(value)
+    private fun parseDateValue(prop: Property, displayZone: ZoneId, raw: String = prop.value): DateValue? {
+        val value = raw.trim()
+        val zoneId = prop.parameters.firstOrNull { it.name == "TZID" }?.value
+        val isDate = DATE_ONLY.matches(value)
         return runCatching {
             if (isDate) {
                 val date = LocalDate.parse(value, DATE_FORMATTER)
@@ -243,7 +233,7 @@ class IcsParser {
                 val local = LocalDateTime.parse(noUtc, formatter)
                 val zone = when {
                     value.endsWith("Z") -> ZoneOffset.UTC
-                    prop.params["TZID"] != null -> runCatching { ZoneId.of(prop.params.getValue("TZID")) }.getOrDefault(displayZone)
+                    zoneId != null -> runCatching { ZoneId.of(zoneId) }.getOrDefault(displayZone)
                     else -> displayZone
                 }
                 DateValue(local.atZone(zone), false)
@@ -274,47 +264,6 @@ class IcsParser {
     private fun occurrenceKey(start: ZonedDateTime, allDay: Boolean): String =
         if (allDay) start.toLocalDate().toString() else start.toInstant().toEpochMilli().toString()
 
-    private fun unfold(ics: String): List<String> {
-        val out = mutableListOf<String>()
-        ics.replace("\r\n", "\n").replace('\r', '\n').split('\n').forEach { line ->
-            if ((line.startsWith(" ") || line.startsWith("\t")) && out.isNotEmpty()) {
-                out[out.lastIndex] = out.last() + line.drop(1)
-            } else if (line.isNotBlank()) {
-                out += line
-            }
-        }
-        return out
-    }
-
-    private fun parseProperty(line: String): IcsProperty? {
-        val colon = line.indexOf(':')
-        if (colon <= 0) return null
-        val left = line.substring(0, colon)
-        val parts = left.split(';')
-        val name = parts.first().uppercase(Locale.US)
-        val params = parts.drop(1).mapNotNull { raw ->
-            val equals = raw.indexOf('=')
-            if (equals <= 0) null else {
-                raw.substring(0, equals).uppercase(Locale.US) to raw.substring(equals + 1).trim('"')
-            }
-        }.toMap()
-        return IcsProperty(name, params, line.substring(colon + 1))
-    }
-
-    private fun IcsProperty.decodedValue(): String =
-        value
-            .replace("\\n", "\n")
-            .replace("\\N", "\n")
-            .replace("\\,", ",")
-            .replace("\\;", ";")
-            .replace("\\\\", "\\")
-
-    private data class IcsProperty(
-        val name: String,
-        val params: Map<String, String>,
-        val value: String,
-    )
-
     private data class DateValue(
         val zoned: ZonedDateTime,
         val allDay: Boolean,
@@ -323,13 +272,14 @@ class IcsParser {
     private data class RawEvent(
         val uid: String,
         val title: String,
-        val start: IcsProperty,
-        val end: IcsProperty?,
+        val start: Property,
+        val end: Property?,
         val duration: Duration?,
         val status: String?,
         val rrule: Recur?,
-        val exDates: List<IcsProperty>,
-        val recurrenceId: IcsProperty?,
+        val rDates: List<Property>,
+        val exDates: List<Property>,
+        val recurrenceId: Property?,
     ) {
         val cancelled: Boolean get() = status == "CANCELLED"
     }

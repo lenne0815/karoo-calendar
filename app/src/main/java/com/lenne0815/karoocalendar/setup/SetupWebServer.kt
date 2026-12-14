@@ -202,7 +202,7 @@ class SetupWebServer(
         }
         return runCatching {
             saveCalendars(changes)
-            HttpResponse(200, "OK", "text/html; charset=utf-8", messagePage("Saved on Karoo."))
+            HttpResponse(200, "OK", "text/html; charset=utf-8", messagePage("Saved on Karoo.", saved = true))
         }.getOrElse {
             HttpResponse(
                 400,
@@ -221,6 +221,7 @@ class SetupWebServer(
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
           <meta name="robots" content="noindex,nofollow">
+          <link rel="icon" href="data:,">
           <title>Karoo Calendar</title>
           <style>
             body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#111;color:#f4f4f4;margin:0;padding:24px}
@@ -271,13 +272,14 @@ class SetupWebServer(
         }
     }
 
-    private fun messagePage(message: String): String =
+    private fun messagePage(message: String, saved: Boolean = false): String =
         """
         <!doctype html>
         <html lang="en">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
+          <link rel="icon" href="data:,">
           <title>Karoo Calendar</title>
           <style>
             body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#111;color:#f4f4f4;margin:0;padding:24px}
@@ -289,7 +291,7 @@ class SetupWebServer(
           <main>
             <h1>Karoo Calendar</h1>
             <p>${escapeHtml(message)}</p>
-            <p><a href="$path">Back</a></p>
+            ${if (saved) "" else """<p><a href="$path">Back</a></p>"""}
           </main>
         </body>
         </html>

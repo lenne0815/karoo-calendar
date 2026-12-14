@@ -55,11 +55,11 @@ class CalendarRepository internal constructor(
                 editor.putString(key(KEY_URL, slot), newUrl)
                     .remove(key(KEY_CACHE, slot))
                     .remove(key(KEY_LAST_ATTEMPT, slot))
+                    .remove(key(KEY_LAST_ERROR, slot))
                     .putLong(key(KEY_GENERATION, slot), generation(slot) + 1)
             }
             if (change.remove) editor.remove(key(KEY_NAME, slot))
             else change.name?.let { editor.putString(key(KEY_NAME, slot), it) }
-            editor.remove(key(KEY_LAST_ERROR, slot))
         }
         editor.apply()
     }
@@ -85,7 +85,7 @@ class CalendarRepository internal constructor(
         }
         val statuses = configuredSlots.map { slot ->
             CalendarSyncStatus(slot, calendarName(slot), caches[slot]?.lastSyncMillis ?: 0L,
-                prefs.getString(key(KEY_LAST_ERROR, slot), null))
+                prefs.getString(key(KEY_LAST_ERROR, slot), null), caches[slot]?.days?.containsKey(dayIso) == true)
         }
         val events = configuredSlots.flatMap { slot ->
             caches[slot]?.eventsFor(dayIso).orEmpty().map { event ->
