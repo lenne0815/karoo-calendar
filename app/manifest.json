@@ -1,0 +1,11 @@
+{
+  "label": "Karoo Calendar",
+  "packageName": "com.lenne0815.karoocalendar",
+  "iconUrl": "https://github.com/lenne0815/karoo-calendar/releases/download/v1.0.2/icon.png",
+  "latestApkUrl": "https://github.com/lenne0815/karoo-calendar/releases/download/v1.0.2/karoo-calendar-1.0.2.apk",
+  "latestVersion": "1.0.2",
+  "latestVersionCode": 6,
+  "developer": "lenne0815",
+  "description": "See today's Google Calendar events on your Karoo while you ride. Combine two calendars, highlight current and upcoming events and keep eight days available offline.",
+  "releaseNotes": "Adds update information for the Karoo Extensions Library and removes unused background permissions."
+}

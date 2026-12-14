@@ -4,11 +4,18 @@
 
 ## Install
 
-The GitHub release includes source code. To build the app, use JDK 17 and the Android SDK with platform 35. Enable USB debugging on your Karoo and connect it to your computer.
+On the latest-generation Karoo, use the [Hammerhead Companion app](https://support.hammerhead.io/hc/en-us/articles/31576497036827-Companion-App-Sideloading) on iPhone or Android.
+
+1. Update Karoo OS and the Companion app. Connect the Karoo to Wi-Fi and pair it with your phone.
+2. On your phone, long-press [Download Karoo Calendar 1.0.2](https://github.com/lenne0815/karoo-calendar/releases/download/v1.0.2/karoo-calendar-1.0.2.apk) and share the link with Hammerhead Companion. You can also share the downloaded APK file.
+3. Choose **Install** on the Karoo. Open **Karoo Calendar** when installation finishes.
+
+The signed 1.0.1 APK can be upgraded in place. If you previously installed a self-built or debug APK with a different signing key, have your private links ready before uninstalling it. Uninstalling clears your settings and saved agenda.
+
+For USB installation, download the APK, enable USB debugging and run this command from the download folder.
 
 ```bash
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r karoo-calendar-1.0.2.apk
 ```
 
 ## Connect your calendars
@@ -66,7 +73,7 @@ All-day events have their own row. **NOW** highlights an active timed event. Oth
 
 ## Development
 
-The app bundles Hammerhead [karoo-ext 1.1.9](https://github.com/hammerheadnav/karoo-ext/releases/tag/1.1.9). No GitHub Packages credentials are required.
+Build with JDK 17 and Android SDK platform 35. The app bundles Hammerhead [karoo-ext 1.1.9](https://github.com/hammerheadnav/karoo-ext/releases/tag/1.1.9). No GitHub Packages credentials are required.
 
 ```bash
 ./gradlew test assembleDebug lintDebug assembleRelease
@@ -78,4 +85,4 @@ For the Android ride-field test, use a dedicated emulator with the debug app ins
 ./gradlew :app:connectedDebugAndroidTest
 ```
 
-The release build is unsigned. The README image is a generated device mockup based on the real ride field with fictional events.
+Local release builds are unsigned. Published APKs are signed separately with the project's release key. Starting with 1.0.2, the APK points to the [Karoo update manifest](https://raw.githubusercontent.com/lenne0815/karoo-calendar/main/app/manifest.json). The README image is a generated device mockup based on the real ride field with fictional events.
